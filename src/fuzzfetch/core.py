@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from pytz import timezone
 
 try:
-    from sentry_fuzzing_config import init as sentry_init
+    from mozsec_sentry import init as sentry_init
 
     HAVE_SENTRY = True
 except ImportError:
