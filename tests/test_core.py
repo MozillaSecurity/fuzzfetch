@@ -6,7 +6,8 @@
 import pytest  # pylint: disable=import-error
 from freezegun import freeze_time  # pylint: disable=import-error
 
-from fuzzfetch.core import Fetcher
+from fuzzfetch.core import TOOLCHAIN_NS, Fetcher
+from fuzzfetch.errors import FetcherException
 from fuzzfetch.models import BuildFlags, BuildTask, Platform, Product
 
 
@@ -94,3 +95,112 @@ def test_auto_name(branch, mocker, product, expected):
     platform = Platform("Linux", "x86_64")
     fetch = Fetcher(branch, "latest", BuildFlags(), [], platform, product=product)
     assert fetch.get_auto_name() == expected
+
+
+def _offline_fetcher(mocker, targets, platform):
+    """Create a Fetcher that doesn't require network access"""
+    mocker.patch(
+        "fuzzfetch.core.Fetcher.build_info",
+        new_callable=mocker.PropertyMock,
+        return_value={"buildid": "20251107000000"},
+    )
+    task = BuildTask("https://index/task/fake", "https://queue", {"taskId": "abc"})
+    return Fetcher("central", task, BuildFlags(), targets, platform)
+
+
+def test_llvm_symbolizer_url(mocker, requests_mock):
+    """Test the latest llvm-symbolizer toolchain is selected"""
+    # pylint: disable=protected-access
+    index = BuildTask.TASKCLUSTER_API % ("index",)
+    queue = BuildTask.TASKCLUSTER_API % ("queue",)
+
+    def _names(*names):
+        return [{"name": name} for name in names]
+
+    requests_mock.post(
+        f"{index}/namespaces/{TOOLCHAIN_NS}",
+        [
+            {
+                "json": {
+                    "namespaces": _names(
+                        "linux64-clang-23",
+                        "linux64-llvm-symbolizer-16",
+                        "linux64-llvm-symbolizer-23",
+                    ),
+                    "continuationToken": "page2",
+                }
+            },
+            {
+                "json": {
+                    "namespaces": _names(
+                        "linux32-llvm-symbolizer-99",
+                        "linux64-llvm-symbolizer-21",
+                        "linux64-llvm-symbolizer-99-foo",
+                    ),
+                }
+            },
+        ],
+    )
+    latest = requests_mock.get(
+        f"{index}/task/{TOOLCHAIN_NS}.linux64-llvm-symbolizer-23.latest",
+        json={"taskId": "symTaskId"},
+    )
+    fetcher = _offline_fetcher(mocker, ["llvm-symbolizer"], Platform("Linux", "x86_64"))
+    for _ in range(2):
+        assert fetcher._llvm_symbolizer_url == (
+            f"{queue}/task/symTaskId/artifacts/public/build/llvm-symbolizer.tar.zst"
+        )
+    # second page requested using continuationToken
+    assert requests_mock.request_history[1].json() == {"continuationToken": "page2"}
+    # memoized
+    assert latest.call_count == 1
+
+
+def test_llvm_symbolizer_unsupported_platform(mocker, requests_mock):
+    """Test llvm-symbolizer on a platform without a toolchain"""
+    # pylint: disable=protected-access
+    index = BuildTask.TASKCLUSTER_API % ("index",)
+    requests_mock.post(
+        f"{index}/namespaces/{TOOLCHAIN_NS}",
+        json={"namespaces": [{"name": "linux64-llvm-symbolizer-23"}]},
+    )
+    fetcher = _offline_fetcher(mocker, ["llvm-symbolizer"], Platform("Linux", "arm64"))
+    with pytest.raises(FetcherException, match="for linux64-aarch64"):
+        _ = fetcher._llvm_symbolizer_url
+
+
+def test_llvm_symbolizer_resolve_targets(mocker):
+    """Test llvm-symbolizer is resolved and not treated as a test archive"""
+    fetcher = _offline_fetcher(mocker, ["llvm-symbolizer"], Platform("Linux", "x86_64"))
+    mocker.patch(
+        "fuzzfetch.core.Fetcher._llvm_symbolizer_url",
+        new_callable=mocker.PropertyMock,
+        return_value="https://queue/sym.tar.zst",
+    )
+    resolve = mocker.patch("fuzzfetch.core.resolve_url")
+    fetcher.resolve_targets(["llvm-symbolizer"])
+    resolve.assert_called_once_with("https://queue/sym.tar.zst")
+
+
+def test_extract_llvm_symbolizer(tmp_path, mocker):
+    """Test llvm-symbolizer replaces any existing copy at the top level"""
+
+    def fake_extract_tar(_self, _url, path):
+        (path / "llvm-symbolizer" / "bin").mkdir(parents=True)
+        (path / "llvm-symbolizer" / "bin" / "llvm-symbolizer").write_text("new")
+
+    mocker.patch("fuzzfetch.core.Fetcher.extract_tar", new=fake_extract_tar)
+    mocker.patch(
+        "fuzzfetch.core.Fetcher._llvm_symbolizer_url",
+        new_callable=mocker.PropertyMock,
+        return_value="https://queue/sym.tar.zst",
+    )
+    (tmp_path / "llvm-symbolizer").write_text("old")
+    fetcher = _offline_fetcher(mocker, ["llvm-symbolizer"], Platform("Linux", "x86_64"))
+    fetcher.extract_build(tmp_path)
+    assert (tmp_path / "llvm-symbolizer").read_text() == "new"
+    # temporary extraction directory is removed
+    assert set(tmp_path.iterdir()) == {
+        tmp_path / "llvm-symbolizer",
+        tmp_path / "taskcluster-build-task",
+    }

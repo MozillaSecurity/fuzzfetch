@@ -15,10 +15,11 @@ from logging import DEBUG, INFO, WARNING, basicConfig, getLogger
 from pathlib import Path
 from platform import system
 from shutil import copy
-from tempfile import mkstemp
+from tempfile import mkdtemp, mkstemp
 from typing import TYPE_CHECKING, Any
 
 from pytz import timezone
+from requests import RequestException
 
 try:
     from mozsec_sentry import init as sentry_init
@@ -28,7 +29,7 @@ except ImportError:
     HAVE_SENTRY = False
 
 from .args import FetcherArgs
-from .download import download_url, get_url, resolve_url
+from .download import HTTP_SESSION, download_url, get_url, resolve_url
 from .errors import FetcherException
 from .extract import extract_dmg, extract_tar, extract_zip
 from .models import (
@@ -54,6 +55,7 @@ except PackageNotFoundError:
 
 LOG = getLogger("fuzzfetch")
 BUG_URL = "https://github.com/MozillaSecurity/fuzzfetch/issues/"
+TOOLCHAIN_NS = "gecko.cache.level-3.toolchains.v3"
 
 
 class Fetcher:
@@ -288,6 +290,45 @@ class Fetcher:
         return f"{self._task.queue_server}/task/{self.task_id}/artifacts"
 
     @property
+    def _llvm_symbolizer_url(self) -> str:
+        """Find the url of the latest llvm-symbolizer toolchain for the platform"""
+        if "_llvm_symbolizer_url" not in self._memo:
+            # toolchain platforms match gecko platforms, except for linux32
+            gecko_platform = self._platform.gecko_platform
+            plat = {"linux": "linux32"}.get(gecko_platform, gecko_platform)
+            index = BuildTask.TASKCLUSTER_API % ("index",)
+            re_name = re.compile(rf"{re.escape(plat)}-llvm-symbolizer-(\d+)")
+            versions: list[int] = []
+            query: dict[str, str] = {}
+            while True:
+                try:
+                    resp = HTTP_SESSION.post(
+                        f"{index}/namespaces/{TOOLCHAIN_NS}", json=query
+                    )
+                    resp.raise_for_status()
+                except RequestException as exc:
+                    raise FetcherException(exc) from None
+                data = resp.json()
+                versions.extend(
+                    int(match.group(1))
+                    for namespace in data["namespaces"]
+                    if (match := re_name.fullmatch(namespace["name"]))
+                )
+                if not data.get("continuationToken"):
+                    break
+                query = {"continuationToken": data["continuationToken"]}
+            if not versions:
+                raise FetcherException(f"Unable to find llvm-symbolizer for {plat}")
+            namespace = f"{TOOLCHAIN_NS}.{plat}-llvm-symbolizer-{max(versions)}.latest"
+            task_id = get_url(f"{index}/task/{namespace}").json()["taskId"]
+            queue = BuildTask.TASKCLUSTER_API % ("queue",)
+            self._memo["_llvm_symbolizer_url"] = (
+                f"{queue}/task/{task_id}/artifacts/public/build/llvm-symbolizer.tar.zst"
+            )
+        assert isinstance(self._memo["_llvm_symbolizer_url"], str)
+        return self._memo["_llvm_symbolizer_url"]
+
+    @property
     def id(self) -> str:
         """Return the build's id (date stamp)"""
         # pylint: disable=invalid-name
@@ -430,6 +471,10 @@ class Fetcher:
             resolve_url(self.artifact_url("generated-files.tar.gz"))
             resolve_url(self.artifact_url("mozsearch-distinclude.map"))
 
+        if "llvm-symbolizer" in targets_remaining:
+            targets_remaining.remove("llvm-symbolizer")
+            resolve_url(self._llvm_symbolizer_url)
+
         for target in targets_remaining:
             for ext in ("zst", "gz"):
                 with suppress(FetcherException):
@@ -543,6 +588,10 @@ class Fetcher:
                 outfile=path / "mozsearch-distinclude.map",
             )
 
+        if "llvm-symbolizer" in targets_remaining:
+            targets_remaining.remove("llvm-symbolizer")
+            self.extract_llvm_symbolizer(path)
+
         # any still remaining targets are assumed to be test artifacts
         for target in targets_remaining:
             for ext in ("zst", "gz"):
@@ -645,6 +694,22 @@ class Fetcher:
             extract_tar(tar_fn, mode, path, self._product.name)
         finally:
             os.unlink(tar_fn)
+
+    def extract_llvm_symbolizer(self, path: PathArg = ".") -> None:
+        """
+        Download and extract the latest llvm-symbolizer toolchain
+
+        Arguments:
+            path: directory to place llvm-symbolizer in
+        """
+        # extract next to the destination so files can be moved into place
+        tmp_path = Path(mkdtemp(prefix="fuzzfetch-", dir=path))
+        try:
+            self.extract_tar(self._llvm_symbolizer_url, tmp_path)
+            for entry in (tmp_path / "llvm-symbolizer" / "bin").iterdir():
+                entry.replace(Path(path) / entry.name)
+        finally:
+            junction_rmtree(tmp_path)
 
     def download_apk(self, path: PathArg = ".") -> None:
         """
