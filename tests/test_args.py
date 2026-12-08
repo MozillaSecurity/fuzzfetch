@@ -84,3 +84,9 @@ def test_target_assigned_searchfox_when_build_contains_searchfox(fetcher_args):
         ]
     )
     assert args.target == ["searchfox"]
+
+
+def test_llvm_symbolizer_target(fetcher_args):
+    """Test llvm-symbolizer is accepted as a target."""
+    args = fetcher_args.parse_args(["--target", "firefox", "llvm-symbolizer"])
+    assert args.target == ["firefox", "llvm-symbolizer"]

@@ -14,11 +14,12 @@ from importlib.metadata import PackageNotFoundError, version
 from logging import DEBUG, INFO, WARNING, basicConfig, getLogger
 from pathlib import Path
 from platform import system
-from shutil import copy
-from tempfile import mkstemp
+from shutil import copy, move
+from tempfile import mkdtemp, mkstemp
 from typing import TYPE_CHECKING, Any
 
 from pytz import timezone
+from requests import RequestException
 
 try:
     from mozsec_sentry import init as sentry_init
@@ -28,7 +29,7 @@ except ImportError:
     HAVE_SENTRY = False
 
 from .args import FetcherArgs
-from .download import download_url, get_url, resolve_url
+from .download import HTTP_SESSION, download_url, get_url, resolve_url
 from .errors import FetcherException
 from .extract import extract_dmg, extract_tar, extract_zip
 from .models import (
@@ -54,6 +55,15 @@ except PackageNotFoundError:
 
 LOG = getLogger("fuzzfetch")
 BUG_URL = "https://github.com/MozillaSecurity/fuzzfetch/issues/"
+TOOLCHAIN_NS = "gecko.cache.level-3.toolchains.v3"
+# map gecko platform to llvm-symbolizer toolchain platform
+LLVM_SYMBOLIZER_PLATFORMS = {
+    "linux": "linux32",
+    "linux64": "linux64",
+    "macosx64": "macosx64",
+    "macosx64-aarch64": "macosx64-aarch64",
+    "win64": "win64",
+}
 
 
 class Fetcher:
@@ -288,6 +298,49 @@ class Fetcher:
         return f"{self._task.queue_server}/task/{self.task_id}/artifacts"
 
     @property
+    def _llvm_symbolizer_url(self) -> str:
+        """Find the url of the latest llvm-symbolizer toolchain for the platform"""
+        if "_llvm_symbolizer_url" not in self._memo:
+            assert self._task is not None
+            plat = LLVM_SYMBOLIZER_PLATFORMS.get(self._platform.gecko_platform)
+            if plat is None:
+                raise FetcherException(
+                    "llvm-symbolizer is not available for "
+                    f"{self._platform.system}/{self._platform.machine}"
+                )
+            index_base = BuildTask.TASKCLUSTER_API % ("index",)
+            re_name = re.compile(rf"^{re.escape(plat)}-llvm-symbolizer-(\d+)$")
+            versions = []
+            query: dict[str, str] = {}
+            while True:
+                try:
+                    resp = HTTP_SESSION.post(
+                        f"{index_base}/namespaces/{TOOLCHAIN_NS}", json=query
+                    )
+                    resp.raise_for_status()
+                except RequestException as exc:
+                    raise FetcherException(exc) from None
+                data = resp.json()
+                for namespace in data.get("namespaces", []):
+                    match = re_name.match(namespace["name"])
+                    if match is not None:
+                        versions.append(int(match.group(1)))
+                token = data.get("continuationToken")
+                if not token:
+                    break
+                query = {"continuationToken": token}
+            if not versions:
+                raise FetcherException(f"Unable to find llvm-symbolizer for {plat}")
+            namespace = f"{TOOLCHAIN_NS}.{plat}-llvm-symbolizer-{max(versions)}.latest"
+            task_id = get_url(f"{index_base}/task/{namespace}").json()["taskId"]
+            self._memo["_llvm_symbolizer_url"] = (
+                f"{self._task.queue_server}/task/{task_id}"
+                "/artifacts/public/build/llvm-symbolizer.tar.zst"
+            )
+        assert isinstance(self._memo["_llvm_symbolizer_url"], str)
+        return self._memo["_llvm_symbolizer_url"]
+
+    @property
     def id(self) -> str:
         """Return the build's id (date stamp)"""
         # pylint: disable=invalid-name
@@ -430,6 +483,10 @@ class Fetcher:
             resolve_url(self.artifact_url("generated-files.tar.gz"))
             resolve_url(self.artifact_url("mozsearch-distinclude.map"))
 
+        if "llvm-symbolizer" in targets_remaining:
+            targets_remaining.remove("llvm-symbolizer")
+            resolve_url(self._llvm_symbolizer_url)
+
         for target in targets_remaining:
             for ext in ("zst", "gz"):
                 with suppress(FetcherException):
@@ -543,6 +600,20 @@ class Fetcher:
                 outfile=path / "mozsearch-distinclude.map",
             )
 
+        if "llvm-symbolizer" in targets_remaining:
+            targets_remaining.remove("llvm-symbolizer")
+            # place llvm-symbolizer next to the executable
+            if self._product.name in self._targets:
+                if self._platform.system == "Darwin":
+                    sym_dest = next(path.glob("*.app/Contents/MacOS"))
+                else:
+                    sym_dest = path
+            elif "js" in self._targets:
+                sym_dest = path / "dist" / "bin"
+            else:
+                sym_dest = path
+            self.extract_llvm_symbolizer(sym_dest)
+
         # any still remaining targets are assumed to be test artifacts
         for target in targets_remaining:
             for ext in ("zst", "gz"):
@@ -645,6 +716,30 @@ class Fetcher:
             extract_tar(tar_fn, mode, path, self._product.name)
         finally:
             os.unlink(tar_fn)
+
+    def extract_llvm_symbolizer(self, path: PathArg = ".") -> None:
+        """
+        Download and extract the latest llvm-symbolizer toolchain
+
+        Arguments:
+            path: directory to place llvm-symbolizer in
+        """
+        dest = Path(path)
+        dest.mkdir(parents=True, exist_ok=True)
+        tmp_path = Path(mkdtemp(prefix="fuzzfetch-"))
+        try:
+            self.extract_tar(self._llvm_symbolizer_url, tmp_path)
+            bin_path = tmp_path / "llvm-symbolizer" / "bin"
+            if not bin_path.is_dir():
+                raise FetcherException("llvm-symbolizer archive has unexpected layout")
+            for entry in bin_path.iterdir():
+                target = dest / entry.name
+                if target.exists():
+                    LOG.info(".. replacing existing %s", target)
+                    target.unlink()
+                move(str(entry), str(target))
+        finally:
+            junction_rmtree(tmp_path)
 
     def download_apk(self, path: PathArg = ".") -> None:
         """
