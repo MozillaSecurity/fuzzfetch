@@ -54,6 +54,7 @@ class FetcherArgs:
                 "firefox",
                 "gtest",
                 "js",
+                "llvm-symbolizer",
                 "mozharness",
                 "searchfox",
                 "thunderbird",

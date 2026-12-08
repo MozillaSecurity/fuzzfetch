@@ -38,8 +38,8 @@ options:
 Target:
   --target [TARGET ...]
                         Specify the build artifacts to download. Valid
-                        options: firefox js common gtest mozharness searchfox
-                        thunderbird (default: firefox)
+                        options: firefox js common gtest llvm-symbolizer
+                        mozharness searchfox thunderbird (default: firefox)
   --os {Android,Darwin,Linux,Windows}
                         Specify the target system. (default: Linux)
   --cpu {AMD64,ARM64,aarch64,arm,arm64,i686,x64,x86,x86_64}
@@ -95,6 +95,11 @@ fuzzfetch -a --fuzzing
 To retrieve the latest build from mozilla-central built with `--enable-debug`, you can use the following:
 ```
 fuzzfetch --target js -d
+```
+
+To also retrieve the latest `llvm-symbolizer` toolchain from Taskcluster (placed next to the build executable), you can use the following:
+```
+fuzzfetch --fuzzing -d --target firefox llvm-symbolizer
 ```
 
 To retrieve a specific revision from mozilla-central, you can use the following:
