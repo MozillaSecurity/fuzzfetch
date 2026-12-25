@@ -429,7 +429,7 @@ class Fetcher:
             # We only check that crashreporter symbols exist for builds where it is
             # enabled and only if downloading firefox/thunderbird itself.
             # Add --disable-crashreporter to mozconfig if you don't need them.
-            syms_wanted = bool(self.moz_info["crashreporter"])
+            syms_wanted = bool(self.moz_info.get("crashreporter"))
             targets_remaining.remove(self._product.name)
             if self._platform.system == "Linux":
                 for ext in ("xz", "bz2"):
@@ -511,7 +511,7 @@ class Fetcher:
             # We only check that crashreporter symbols exist for builds where it is
             # enabled and only if downloading firefox/thunderbird itself.
             # Add --disable-crashreporter to mozconfig if you don't need them.
-            syms_wanted = bool(self.moz_info["crashreporter"])
+            syms_wanted = bool(self.moz_info.get("crashreporter"))
             have_exec = True
             if self._platform.system == "Linux":
                 for ext in ("xz", "bz2"):
