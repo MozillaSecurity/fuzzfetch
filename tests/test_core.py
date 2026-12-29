@@ -204,3 +204,23 @@ def test_extract_llvm_symbolizer(tmp_path, mocker):
         tmp_path / "llvm-symbolizer",
         tmp_path / "taskcluster-build-task",
     }
+
+
+def test_missing_mozinfo(mocker, tmp_path):
+    """a build without mozinfo.json can still be resolved and extracted"""
+    mocker.patch("fuzzfetch.core.get_url", side_effect=FetcherException("404"))
+    resolve = mocker.patch("fuzzfetch.core.resolve_url")
+    mocker.patch("fuzzfetch.core.Fetcher.extract_tar")
+    mocker.patch("fuzzfetch.core.Fetcher._write_fuzzmanagerconf")
+    mocker.patch(
+        "fuzzfetch.core.Fetcher._artifact_base",
+        new_callable=mocker.PropertyMock,
+        return_value="public/build/target",
+    )
+    fetcher = _offline_fetcher(mocker, ["firefox"], Platform("Linux", "x86_64"))
+
+    fetcher.resolve_targets(["firefox"])
+    fetcher.extract_build(tmp_path)
+
+    urls = [call.args[0] for call in resolve.call_args_list]
+    assert not any("crashreporter-symbols" in url for url in urls)
